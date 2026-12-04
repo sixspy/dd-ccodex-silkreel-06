@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""race_sr_f06_bath · 并发双请求脚本（争用键「槽温开办锁」）。
+
+对真实运行的 silkreel 服务同时发两个煮茧开办请求，断言：
+  恰一成一败（接通态 200/409；未接通态 202/409），双成即判失败退出码 1。
+
+用法：
+  python race_sr_f06_bath.py --base http://127.0.0.1:13340
+  python race_sr_f06_bath.py --mode unlinked   # 影子匣路径
+脚本不解释下载数据，仅用标准库，独立目录外可直接运行（python -I）。
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import sys
+import urllib.error
+import urllib.request
+
+LOCK_NAME = "槽温开办锁"
+
+
+def _post(base: str, path: str, token: str, payload: dict) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        base.rstrip("/") + path,
+        data=data,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            body = {}
+        return exc.code, body
+
+
+def _patch(base: str, path: str, token: str, payload: dict) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        base.rstrip("/") + path,
+        data=data,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="PATCH",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _login(base: str, name: str, password: str) -> str:
+    req = urllib.request.Request(
+        base.rstrip("/") + "/api/login",
+        data=json.dumps({"login_name": name, "password": password}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))["token"]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="sr_f06 槽温开办锁并发双请求")
+    parser.add_argument("--base", default="http://127.0.0.1:13340")
+    parser.add_argument("--mode", choices=("linked", "unlinked"), default="linked")
+    parser.add_argument("--user-a", default="reeler")
+    parser.add_argument("--user-b", default="reeler2")
+    parser.add_argument("--password", default="silk-demo")
+    args = parser.parse_args()
+
+    token_a = _login(args.base, args.user_a, args.password)
+    token_b = _login(args.base, args.user_b, args.password)
+
+    if args.mode == "linked":
+        _patch(args.base, "/api/stubs/bath", token_a, {"linked": True, "last_temp_c": 97.0})
+        win_code, expect_win = 200, 200
+    else:
+        # 未接通但残留旧温：事故态，期望影子匣 202。
+        _patch(args.base, "/api/stubs/bath", token_a, {"linked": False, "last_temp_c": 96.5})
+        win_code, expect_win = 202, 202
+
+    payload_a = {
+        "session_code": "煮-race脚本-甲",
+        "batch_id": 2,
+        "bath_lane": "西槽",
+        "target_cycles": 3,
+        "note": "race_sr_f06_bath 并发甲",
+    }
+    payload_b = dict(payload_a)
+    payload_b["session_code"] = "煮-race脚本-乙"
+    payload_b["note"] = "race_sr_f06_bath 并发乙"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [
+            pool.submit(_post, args.base, "/api/cook-sessions", token_a, payload_a),
+            pool.submit(_post, args.base, "/api/cook-sessions", token_b, payload_b),
+        ]
+        results = [f.result() for f in futs]
+
+    statuses = sorted(code for code, _ in results)
+    for code, body in results:
+        print(f"status={code} body={json.dumps(body, ensure_ascii=False)[:220]}")
+    print(f"争用键 {LOCK_NAME} 并发结果状态码集合: {statuses}")
+
+    expected = sorted([409, expect_win])
+    if statuses != expected:
+        print(f"FAIL: 期望一成({win_code})一败(409)，实际 {statuses}，疑似双成", file=sys.stderr)
+        return 1
+    print("PASS: 槽温开办锁恰一成一败，无双成")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

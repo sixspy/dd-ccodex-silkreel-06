@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -60,14 +60,15 @@ def actor_from(authorization: str | None, *, write: bool = False) -> dict:
 
 
 def map_err(exc: Exception) -> HTTPException:
+    # HTTPException（如互斥锁 409）须原样透传，不得被后续分支改码。
+    if isinstance(exc, HTTPException):
+        return exc
     if isinstance(exc, LookupError):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, policy.PolicyError):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, PermissionError):
         return HTTPException(status_code=403, detail=str(exc))
-    if isinstance(exc, HTTPException):
-        return exc
     return HTTPException(status_code=500, detail=str(exc))
 
 
@@ -237,6 +238,27 @@ def api_cook_sessions(authorization: str | None = Header(default=None)):
     return cook_flow.list_sessions(db())
 
 
+@app.get("/api/cook/open-gate")
+def api_cook_open_gate(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    return cook_flow.open_gate(db())
+
+
+@app.get("/api/cook-shadow-openings")
+def api_cook_shadows(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    return cook_flow.list_shadows(db())
+
+
+@app.post("/api/cook-sessions/promote-pending")
+def api_promote_cook(authorization: str | None = Header(default=None)):
+    user = actor_from(authorization, write=True)
+    try:
+        return cook_flow.promote_pending(db(), user["login_name"])
+    except Exception as e:
+        raise map_err(e) from e
+
+
 @app.get("/api/cook-sessions/{session_id}")
 def api_cook_session(session_id: int, authorization: str | None = Header(default=None)):
     actor_from(authorization)
@@ -252,7 +274,7 @@ def api_cook_session(session_id: int, authorization: str | None = Header(default
 def api_open_cook(body: CookSessionBody, authorization: str | None = Header(default=None)):
     user = actor_from(authorization, write=True)
     try:
-        return cook_flow.open_session(
+        receipt = cook_flow.open_session(
             db(),
             session_code=body.session_code,
             batch_id=body.batch_id,
@@ -263,6 +285,8 @@ def api_open_cook(body: CookSessionBody, authorization: str | None = Header(defa
         )
     except Exception as e:
         raise map_err(e) from e
+    # 乙路径：未接通收入影子开办匣 → 202；接通且持回执正式开办 → 200。
+    return JSONResponse(receipt, status_code=202 if receipt.get("shadow") else 200)
 
 
 @app.post("/api/cook-sessions/{session_id}/close")

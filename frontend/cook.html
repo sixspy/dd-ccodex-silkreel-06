@@ -25,18 +25,22 @@
     <div class="card">
       <h2>开煮茧场次</h2>
       <p class="muted">须茧批已锁定且槽温空桩已联机。</p>
+      <div id="bath-gate-warning" class="flash err" hidden></div>
       <form id="cook-form" class="inline">
         <label>场次号</label><input name="session_code" required />
         <label>茧批 ID（已锁）</label><input name="batch_id" type="number" value="2" />
         <label>槽列</label>
         <select name="bath_lane">
           <option>甲列</option><option>乙列</option><option>丙列</option><option>丁列</option>
+          <option>西槽</option>
         </select>
         <label>循环数</label><input name="target_cycles" type="number" value="3" />
         <label>备注</label><input name="note" />
-        <button class="btn" type="submit">开场</button>
+        <button id="cook-submit" class="btn" type="submit" disabled>开场</button>
       </form>
+      <p class="muted">槽边警示：煮茧槽温未接通不得借旧温开办；未接通的开办先入影子匣，场次栏须见接通回执。</p>
     </div>
+    <div class="card"><h2>影子开办匣（待接通升正）</h2><div id="cook-shadow-list"></div></div>
     <div class="card"><h2>场次列表</h2><div id="cook-list"></div></div>
   </div>
   <script src="/assets/app.js"></script>

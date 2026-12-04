@@ -21,9 +21,13 @@ def resolve_db() -> Path:
 def open_db(path: Path | None = None) -> sqlite3.Connection:
     p = path or resolve_db()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), check_same_thread=False)
+    conn = sqlite3.connect(str(p), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # 并发写口（如槽温开办锁争用）下等锁而非立刻抛 database is locked。
+    conn.execute("PRAGMA busy_timeout = 30000")
+    # WAL：读写不互斥，互斥锁 SELECT/INSERT 才可能在并发线程间被如实观测。
+    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
@@ -207,7 +211,29 @@ CREATE TABLE IF NOT EXISTS stub_cook_bath (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   linked INTEGER NOT NULL DEFAULT 0,
   last_temp_c REAL,
-  updated_at TEXT
+  updated_at TEXT,
+  link_receipt_token TEXT DEFAULT '',
+  link_receipt_at TEXT DEFAULT ''
+);
+
+-- 乙路径：槽温未接通时的影子开办匣，正式场次栏升正前保持原样。
+CREATE TABLE IF NOT EXISTS cook_shadow_openings (
+  id INTEGER PRIMARY KEY,
+  session_code TEXT NOT NULL UNIQUE,
+  batch_id INTEGER NOT NULL REFERENCES cocoon_batches(id),
+  bath_lane TEXT NOT NULL,
+  target_cycles INTEGER NOT NULL DEFAULT 3,
+  note TEXT DEFAULT '',
+  operator TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT '影子待接通',
+  -- 开办瞬间的槽温证据快照：未接通态与昨班旧温分册留痕，旧温不得顶替。
+  bath_linked_snapshot INTEGER NOT NULL DEFAULT 0,
+  stale_temp_c REAL,
+  link_receipt_token TEXT DEFAULT '',
+  promoted_session_id INTEGER,
+  promoted_temp_c REAL,
+  created_at TEXT NOT NULL,
+  promoted_at TEXT DEFAULT ''
 );
 """
 
@@ -222,6 +248,16 @@ def fetchall(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> list[dict[
 
 def fetchone(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> dict[str, Any] | None:
     return as_dict(conn.execute(sql, args).fetchone())
+
+
+def begin_immediate(conn: sqlite3.Connection) -> None:
+    """开启立即事务：先取得数据库保留写锁，使 check-then-act 具备原子性。
+
+    已在事务中则沿用当前事务（支持嵌套业务流程）。
+    """
+    if conn.in_transaction:
+        return
+    conn.execute("BEGIN IMMEDIATE")
 
 
 def write_journal(
@@ -245,7 +281,19 @@ def write_journal(
 
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    _migrate(conn)
     conn.commit()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对既有库幂等补列；新建库 DDL 已自带，ALTER 失败即跳过。"""
+    bath_cols = {r["name"] for r in conn.execute("PRAGMA table_info(stub_cook_bath)").fetchall()}
+    for col, ddl in (
+        ("link_receipt_token", "ALTER TABLE stub_cook_bath ADD COLUMN link_receipt_token TEXT DEFAULT ''"),
+        ("link_receipt_at", "ALTER TABLE stub_cook_bath ADD COLUMN link_receipt_at TEXT DEFAULT ''"),
+    ):
+        if col not in bath_cols:
+            conn.execute(ddl)
 
 
 def load_seed(conn: sqlite3.Connection) -> None:
@@ -320,7 +368,6 @@ def load_seed(conn: sqlite3.Connection) -> None:
         "INSERT OR IGNORE INTO stub_cook_bath(id, linked, last_temp_c, updated_at) VALUES (1,0,NULL,NULL)"
     )
     conn.commit()
-
 
 def bootstrap(path: Path | None = None) -> sqlite3.Connection:
     conn = open_db(path)

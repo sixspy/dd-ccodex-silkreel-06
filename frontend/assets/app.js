@@ -285,7 +285,80 @@
     loadMetaStepbar();
     const err = document.getElementById("page-err");
     const list = document.getElementById("cook-list");
+    const shadowList = document.getElementById("cook-shadow-list");
     const form = document.getElementById("cook-form");
+    const submitBtn = document.getElementById("cook-submit");
+    const gateWarning = document.getElementById("bath-gate-warning");
+
+    // 闸口试金石：未接通不得把页面刷成可开假绿，按钮保持禁用。
+    async function refreshGate() {
+      try {
+        const gate = await api("/api/cook/open-gate");
+        if (gate.can_open) {
+          if (submitBtn) submitBtn.disabled = false;
+          if (gateWarning) {
+            gateWarning.hidden = true;
+            gateWarning.textContent = "";
+          }
+        } else {
+          if (submitBtn) submitBtn.disabled = true;
+          if (gateWarning) {
+            gateWarning.hidden = false;
+            gateWarning.textContent =
+              gate.warning +
+              "（水温簿末读 " +
+              (gate.bath.last_temp_c ?? "—") +
+              "℃仅作旧温留痕，接通回执：" +
+              (gate.bath.link_receipt_token ? "已发" : "无") +
+              "）";
+          }
+        }
+        return gate;
+      } catch (e) {
+        if (submitBtn) submitBtn.disabled = true;
+        if (gateWarning) {
+          gateWarning.hidden = false;
+          gateWarning.textContent = "槽温闸口核验失败，禁止开办：" + e.message;
+        }
+        return { can_open: false };
+      }
+    }
+
+    async function reloadShadows() {
+      if (!shadowList) return;
+      try {
+        const rows = await api("/api/cook-shadow-openings");
+        shadowList.innerHTML = "";
+        if (!rows.length) {
+          shadowList.textContent = "无待接通影子开办";
+          return;
+        }
+        shadowList.appendChild(
+          renderTable(
+            [
+              { key: "session_code", label: "场次" },
+              { key: "batch_code", label: "茧批" },
+              { key: "bath_lane", label: "槽列" },
+              { key: "status", label: "状态" },
+              {
+                key: "stale_temp_c",
+                label: "开办时旧温℃",
+                render: (r) => r.stale_temp_c ?? "—",
+              },
+              {
+                key: "link_receipt_token",
+                label: "接通回执",
+                render: (r) => (r.link_receipt_token ? "已绑定" : "无（待接通）"),
+              },
+            ],
+            rows
+          )
+        );
+      } catch (e) {
+        flash(err, e.message, "err");
+      }
+    }
+
     async function reload() {
       try {
         const rows = await api("/api/cook-sessions");
@@ -314,9 +387,14 @@
     if (form) {
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
+        // 提交前再核闸口，杜绝未接通借旧温开办。
+        const gate = await refreshGate();
+        if (!gate.can_open) {
+          flash(err, "槽温未接通，开办已转入影子匣或被拒，禁止直接开正式场次", "err");
+        }
         const fd = new FormData(form);
         try {
-          await api("/api/cook-sessions", {
+          const r = await api("/api/cook-sessions", {
             method: "POST",
             body: {
               session_code: fd.get("session_code"),
@@ -326,13 +404,21 @@
               note: fd.get("note") || "",
             },
           });
+          if (r && r.shadow) {
+            flash(err, "槽温未接通：该开办已入影子开办匣，接通回执齐全后服务端升正，正式场次栏未增行。", "ok");
+          }
+          form.reset();
           reload();
+          reloadShadows();
+          refreshGate();
         } catch (e) {
           flash(err, e.message, "err");
         }
       });
     }
+    refreshGate();
     reload();
+    reloadShadows();
   }
 
   async function denierPage() {
@@ -442,6 +528,7 @@
     const err = document.getElementById("page-err");
     const denierBox = document.getElementById("denier-stub");
     const bathBox = document.getElementById("bath-stub");
+    const bathReceipt = document.getElementById("bath-receipt");
     async function reload() {
       try {
         const d = await api("/api/stubs/denier");
@@ -452,7 +539,18 @@
         }
         if (bathBox) {
           bathBox.textContent =
-            "槽温探针：" + (b.linked ? "已联机" : "空桩") + "，末读 " + (b.last_temp_c ?? "—") + "℃";
+            "槽温探针：" + (b.linked ? "已联机" : "空桩未接通") + "，水温簿末读 " + (b.last_temp_c ?? "—") + "℃";
+        }
+        if (bathReceipt) {
+          if (b.linked && b.link_receipt_token) {
+            bathReceipt.textContent =
+              "接通回执：已发（" + b.link_receipt_token.slice(0, 8) + "…，" + (b.link_receipt_at || "") + "）";
+            bathReceipt.className = "flash ok";
+          } else {
+            bathReceipt.textContent =
+              "接通回执：无。未接通态下水温簿旧温不得顶替开办，煮茧开办将进影子匣。";
+            bathReceipt.className = "flash err";
+          }
         }
       } catch (e) {
         flash(err, e.message, "err");
